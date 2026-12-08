@@ -208,6 +208,16 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
+data/raw/*
+!data/raw/.gitkeep
+data/exported_features/*
+!data/exported_features/.gitkeep
+*.csv
+*.npz
+*.h5
+*.pt
+*.pth
+
 # Ruff stuff:
 .ruff_cache/
 
