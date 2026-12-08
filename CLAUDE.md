@@ -34,3 +34,25 @@ The optimal Gatti filter is
 Optimal Brain Damage uses parameter saliency
 `s_i = 0.5 * F_ii * w_i^2`, where `F_ii` is the diagonal Fisher information.
 Pruning sparsity must not exceed the specified percolation threshold `p_c = 0.92`.
+
+## Reproducibility and data splits
+
+Use `set_global_seed(42)` from `src.shared.data` before initializing models or
+stochastic training. `(X, y, meta, splits) = load_mjd_subset(...)` reads
+`data/raw/mjd_complete_subset.npz`. The loader filters events once by
+`85 <= t50_idx <= 205`,
+selects the first requested rows, clips timing shifts to 25 samples, and returns
+fixed stratified 70/10/20 train/validation/test indices.
+Majorana `y` values are the selected PSD target label and are not gamma/neutron
+particle classes.
+
+Prevent data leakage. Fit PCA, Beta-VAE, 1D-CNN, InfoNCE, Gatti filter, Score
+MLP, Diffusion, and RealNVP only on `splits["train"]`; use
+`splits["val"]` for model selection and `splits["test"]` only for final
+evaluation. Transforming rows outside the training split is allowed only after
+fitting is complete.
+
+The handoff archive `data/exported_features/artyom_outputs.npz` must include
+`event_id`, `idx_train`, `idx_val`, and `idx_test` alongside `z_qratio`,
+`z_pca`, `lambda_max`, `z_vae`, `z_cnn`, and `z_infonce`. Vlad's loader must
+verify exact event and split alignment before consuming the archive.
