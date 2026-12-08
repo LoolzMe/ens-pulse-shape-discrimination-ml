@@ -2,7 +2,26 @@
 
 This repository explores detector pulse-shape discrimination (PSD) with classical
 features, neural inference, score-based diffusion, normalizing flows, and weight
-pruning.
+pruning. For now based on Marajona Demostrator. 
+
+## Project plan
+
+1. **Phase 1 — Shared data contract (`src/shared/`)**
+   - Freeze the `(X, y, meta)` loaders and train/val/test splits for Track A (COMPASS, Majorana) and Track B.
+   - Standardize Majorana preprocessing ($Q(t) \to I(t)$ differentiation and baseline subtraction) and verify the `artyom_outputs.npz` handoff schema.
+
+2. **Phase 2 — Parallel core implementation (`artyom` & `vlad` branches)**
+   - **Block 1 (Artyom):** Implement classical $Q_{\text{ratio}}$ and linear PCA baselines, train NN 1–3 ($\beta$-VAE, 1D-CNN, InfoNCE), generate Figures 1–2, and export `artyom_outputs.npz`.
+   - **Block 2 (Vlad):** Implement the analytical Gatti optimal filter and EM/OmniFold spectrum deconvolution; generate Figure 3.
+   - **Block 3 (Vlad):** Train NN 4 (likelihood-ratio MLP, Laplace BNN, OBD weight pruning) and NN 5 (score diffusion + speciation check) using fallback features until handoff; generate Figure 4.
+
+3. **Phase 3 — Integration & generative posterior (`main`)**
+   - Plug Artyom's exported `artyom_outputs.npz` into Vlad's Fisher information / Data Processing Inequality audit and regenerate Figure 4.
+   - **Block 4 (Vlad):** Train NN 6 (conditional RealNVP) for $p(E, \theta \mid x)$ and double-pulse pile-up tests; generate Figure 5.
+
+4. **Phase 4 — Validation & final report**
+   - Run controlled stress tests (timing-jitter and SNR sweeps) and multi-seed error bars across all models.
+   - Verify end-to-end CPU reproducibility from a clean `main` branch and assemble the final report around Figures 1–5.
 
 ## Repository layout and collaboration
 
@@ -32,6 +51,15 @@ waveforms with shape `(events, samples)`, `y` is an int64 vector (`0` for gamma,
 `load_track_a_compass()` reads the two class CSVs when available and otherwise
 uses synthetic Track B data. `generate_track_b_pulses()` provides the synthetic
 waveforms directly.
+`load_track_a_majorana()` loads Majorana Demonstrator HDF5 waveforms. Its `y`
+values come from the selected `target_label` (default: `psd_label_low_avse`) and
+do not represent gamma (`0`) and neutron (`1`) classes. With
+`target_label="clean_all"`, `y` is `1` only when all four PSD labels are `1`,
+and `0` otherwise.
+`load_mjd_subset()` loads the reduced NPZ dataset. Its `y` values come from the
+selected `target_label` (default: `y_low_avse`) and likewise are not gamma/neutron
+class labels. It returns 200 samples per waveform at 10 ns spacing, aligned to
+the 50% charge crossing by default.
 
 Run Artyom's block with `python -m src.artyom.run_artyom`. It writes Figures 1–2
 to `figures/` and the handoff archive to
