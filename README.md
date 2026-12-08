@@ -2,12 +2,12 @@
 
 This repository explores detector pulse-shape discrimination (PSD) with classical
 features, neural inference, score-based diffusion, normalizing flows, and weight
-pruning. For now based on Marajona Demostrator. 
+pruning. The current real-data workflow uses the Majorana Demonstrator subset.
 
 ## Project plan
 
 1. **Phase 1 — Shared data contract (`src/shared/`)**
-   - Freeze the `(X, y, meta)` loaders and train/val/test splits for Track A (COMPASS, Majorana) and Track B.
+   - Freeze the data-loader contracts and train/validation/test splits for Track A (COMPASS, Majorana) and Track B.
    - Standardize Majorana preprocessing ($Q(t) \to I(t)$ differentiation and baseline subtraction) and verify the `artyom_outputs.npz` handoff schema.
 
 2. **Phase 2 — Parallel core implementation (`artyom` & `vlad` branches)**
@@ -45,9 +45,10 @@ directories preserve their layout with `.gitkeep` files.
 
 ## Data interface and handoff
 
-Both tracks use the shared interface `(X, y, meta)`: `X` is a float32 matrix of
-waveforms with shape `(events, samples)`, `y` is an int64 vector (`0` for gamma,
-`1` for neutron), and `meta` contains event parameters and the sample-time grid.
+COMPASS and synthetic Track B loaders return `(X, y, meta)`, where `X` is a
+float32 waveform matrix, `y` is an int64 label vector, and `meta` contains event
+parameters and the sample-time grid. COMPASS and synthetic Track B use `0` for
+gamma and `1` for neutron.
 `load_track_a_compass()` reads the two class CSVs when available and otherwise
 uses synthetic Track B data. `generate_track_b_pulses()` provides the synthetic
 waveforms directly.
@@ -56,17 +57,29 @@ values come from the selected `target_label` (default: `psd_label_low_avse`) and
 do not represent gamma (`0`) and neutron (`1`) classes. With
 `target_label="clean_all"`, `y` is `1` only when all four PSD labels are `1`,
 and `0` otherwise.
-`load_mjd_subset()` loads the reduced NPZ dataset. Its `y` values come from the
-selected `target_label` (default: `y_low_avse`) and likewise are not gamma/neutron
-class labels. It returns 200 samples per waveform at 10 ns spacing, aligned to
-the 50% charge crossing by default.
+`(X, y, meta, splits) = load_mjd_subset(...)` loads
+`data/raw/mjd_complete_subset.npz`. `X` contains 200 float32 samples per event, `y` is an
+int64 vector from `target_label` (default: `y_low_avse`), and `meta` includes
+`event_id`, energy, timing, detector, pulse-shape, SNR, and sample-time values.
+Majorana labels are not gamma/neutron class labels. The loader filters a fixed
+master pool by `85 <= t50_idx <= 205`, then selects the first `n_events` rows.
+Optional timing jitter is seeded and clipped to 25 samples in either direction.
+`splits` contains fixed stratified 70/10/20 train/validation/test row indices.
+
+Call `set_global_seed(42)` before initializing models or running stochastic
+training. Fit every unsupervised and supervised method, including PCA, Beta-VAE,
+1D-CNN, InfoNCE, Gatti filter, Score MLP, Diffusion, and RealNVP, only on
+`splits["train"]`; use `splits["val"]` for model selection and `splits["test"]`
+only for final evaluation.
 
 Run Artyom's block with `python -m src.artyom.run_artyom`. It writes Figures 1–2
 to `figures/` and the handoff archive to
-`data/exported_features/artyom_outputs.npz`. The archive contains `X`, `y`,
-`z_qratio`, `z_pca`, `lambda_max`, `z_vae`, `z_cnn`, and `z_infonce`. Vlad's
-script reads this contract, or generates fallback features when the archive is
-absent, and writes Figures 3–5.
+`data/exported_features/artyom_outputs.npz`. Alongside `z_qratio`, `z_pca`,
+`lambda_max`, `z_vae`, `z_cnn`, and `z_infonce`, the archive must contain
+`event_id`, `idx_train`, `idx_val`, and `idx_test`. Vlad's script verifies these
+identifiers and split indices against its independent loader before using the
+handoff. If the archive is absent, it generates fallback features from the same
+Majorana subset, fitting PCA and the autoencoder only on training rows.
 
 ## Analysis blocks
 

@@ -1,8 +1,50 @@
 """Synthetic and CSV-backed detector pulse data interfaces."""
 
+import os
+import random
 from pathlib import Path
 
 import numpy as np
+import torch
+from sklearn.model_selection import train_test_split
+
+DEFAULT_SEED = 42
+
+
+def set_global_seed(seed: int = DEFAULT_SEED) -> None:
+    """Seed process-level random generators and enable deterministic cuDNN."""
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.backends.cudnn.deterministic = True
+
+
+def verify_alignment(
+    meta_a: dict[str, np.ndarray],
+    splits_a: dict[str, np.ndarray],
+    meta_b: dict[str, np.ndarray],
+    splits_b: dict[str, np.ndarray],
+) -> bool:
+    """Raise if event IDs or split indices differ at the byte level."""
+    def assert_identical(name: str, values_a: np.ndarray, values_b: np.ndarray) -> None:
+        array_a = np.asarray(values_a)
+        array_b = np.asarray(values_b)
+        if (
+            array_a.dtype != array_b.dtype
+            or array_a.shape != array_b.shape
+            or array_a.tobytes() != array_b.tobytes()
+        ):
+            raise AssertionError(f"{name} does not match bit-for-bit")
+
+    assert_identical("event_id", meta_a["event_id"], meta_b["event_id"])
+    for split_name in ("train", "val", "test"):
+        assert_identical(
+            f"splits[{split_name!r}]",
+            splits_a[split_name],
+            splits_b[split_name],
+        )
+    return True
 
 
 def _rise_decay(t: np.ndarray, tau_decay: float, tau_rise: float) -> np.ndarray:
@@ -22,7 +64,7 @@ def generate_track_b_pulses(
     dt_ns: float = 2.0,
     snr: float = 5.0,
     jitter_std_ns: float = 4.0,
-    seed: int = 42,
+    seed: int = DEFAULT_SEED,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray | float]]:
     """Generate synthetic gamma/neutron waveforms with timing jitter and noise."""
     if n_events <= 0 or d_steps <= 0:
@@ -202,15 +244,22 @@ def load_mjd_subset(
     use_current: bool = True,
     shaping_steps: int = 6,
     target_label: str = "y_low_avse",
-    seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
-    """Load a reduced Majorana Demonstrator dataset from an NPZ archive."""
+    seed: int = DEFAULT_SEED,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+]:
+    """Load aligned Majorana waveforms, metadata, and deterministic data splits."""
     if n_events <= 0:
         raise ValueError("n_events must be positive")
-    if jitter_std_ns < 0 or extra_noise_std < 0:
-        raise ValueError("jitter_std_ns and extra_noise_std must be non-negative")
-    if use_current and shaping_steps <= 0:
-        raise ValueError("shaping_steps must be positive when use_current is True")
+    if not np.isfinite(jitter_std_ns) or not 0 <= jitter_std_ns <= 250:
+        raise ValueError("jitter_std_ns must be between 0 and 250 ns")
+    if not np.isfinite(extra_noise_std) or extra_noise_std < 0:
+        raise ValueError("extra_noise_std must be non-negative")
+    if use_current and not 1 <= shaping_steps <= 14:
+        raise ValueError("shaping_steps must be between 1 and 14 when use_current is True")
 
     supported_labels = {"y_low_avse", "y_high_avse", "y_dcr", "y_lq", "y_clean"}
     if target_label not in supported_labels:
@@ -226,6 +275,7 @@ def load_mjd_subset(
     with np.load(path) as data:
         q_buf = data["X_charge"].astype(np.float32)
         y_all = data[target_label].astype(np.int64)
+        event_id_all = data["event_id"]
         energy_all = data["E"].astype(np.float32)
         t0_all = data["t0"].astype(np.float32)
         detector_all = data["detector"].astype(np.int16)
@@ -236,66 +286,80 @@ def load_mjd_subset(
             data["theta_avse"].astype(np.float32) if not use_current else None
         )
 
-    if q_buf.ndim != 2:
-        raise ValueError("X_charge must be a 2D array of waveforms")
-    if q_buf.shape[1] == 0:
-        raise ValueError("X_charge waveforms must contain samples")
+    if q_buf.ndim != 2 or q_buf.shape[1] != 384:
+        raise ValueError("X_charge must contain 384-sample waveforms")
 
     rng = np.random.default_rng(seed)
     sub_win = 200
     half_pre = 60
     offset = shaping_steps if use_current else 0
-    jitter_samples = jitter_std_ns / 10.0
+    has_t50 = np.any(q_buf >= 0.50, axis=1)
+    t50_all = np.argmax(q_buf >= 0.50, axis=1)
+    master_valid = has_t50 & (t50_all >= 85) & (t50_all <= 205)
+    selected_indices = np.flatnonzero(master_valid)[:n_events]
+    if jitter_std_ns > 0:
+        shifts = np.clip(
+            np.rint(rng.normal(0.0, jitter_std_ns / 10.0, size=len(selected_indices))),
+            -25,
+            25,
+        ).astype(np.int64)
+    else:
+        shifts = np.zeros(len(selected_indices), dtype=np.int64)
+
     x_list: list[np.ndarray] = []
-    valid_indices: list[int] = []
-    drift_times_ns: list[float] = []
-
-    for i, q in enumerate(q_buf):
-        crossings = np.flatnonzero(q >= 0.50)
-        if crossings.size == 0:
-            continue
-        t50_idx = int(crossings[0])
-
-        center_idx = t50_idx if align_t50 else 125
-        if jitter_samples > 0:
-            center_idx += int(np.round(rng.normal(0.0, jitter_samples)))
-
+    for event_index, t50_idx, shift in zip(
+        selected_indices, t50_all[selected_indices], shifts, strict=True
+    ):
+        center_idx = int(t50_idx) if align_t50 else 125
+        center_idx += int(shift)
         start = center_idx - half_pre
         end = start + sub_win + offset
         if start < 0 or end > q_buf.shape[1]:
-            continue
+            raise RuntimeError("The deterministic validity filter produced an invalid window")
 
-        q_slice = q[start:end]
+        q_slice = q_buf[event_index, start:end]
         if use_current:
             waveform = q_slice[offset:] - q_slice[:-offset]
         else:
             waveform = q_slice[:sub_win]
 
         x_list.append(waveform)
-        valid_indices.append(i)
-        drift_times_ns.append((t50_idx - 64) * 10.0)
-        if len(x_list) >= n_events:
-            break
 
     X = np.asarray(x_list, dtype=np.float32).reshape(-1, sub_win)
     if extra_noise_std > 0:
         X += rng.normal(0.0, extra_noise_std, size=X.shape).astype(np.float32)
 
-    indices = np.asarray(valid_indices, dtype=np.intp)
-    y = y_all[indices]
+    y = y_all[selected_indices]
     theta_avse = (
-        np.max(X, axis=1) if use_current else theta_avse_all[indices]
+        np.max(X, axis=1) if use_current else theta_avse_all[selected_indices]
     )
     meta = {
-        "E": energy_all[indices],
-        "t0": t0_all[indices],
-        "drift_time_ns": np.asarray(drift_times_ns, dtype=np.float32),
+        "event_id": event_id_all[selected_indices],
+        "E": energy_all[selected_indices],
+        "t0": t0_all[selected_indices],
+        "drift_time_ns": ((t50_all[selected_indices] - 64) * 10.0).astype(np.float32),
         "theta": theta_avse.astype(np.float32),
-        "theta_dcr": dcr_all[indices],
-        "detector": detector_all[indices],
+        "theta_dcr": dcr_all[selected_indices],
+        "detector": detector_all[selected_indices],
         "snr_physical": (
-            pulse_height_all[indices] / (baseline_std_all[indices] + 1e-6)
+            pulse_height_all[selected_indices]
+            / (baseline_std_all[selected_indices] + 1e-6)
         ).astype(np.float32),
         "t_grid": (np.arange(sub_win, dtype=np.float32) - half_pre) * 10.0,
     }
-    return X, y, meta
+    indices = np.arange(len(y), dtype=np.int64)
+    idx_train, idx_remaining = train_test_split(
+        indices, test_size=0.30, stratify=y, random_state=DEFAULT_SEED
+    )
+    idx_val, idx_test = train_test_split(
+        idx_remaining,
+        test_size=2 / 3,
+        stratify=y[idx_remaining],
+        random_state=DEFAULT_SEED,
+    )
+    splits = {
+        "train": idx_train.astype(np.int64, copy=False),
+        "val": idx_val.astype(np.int64, copy=False),
+        "test": idx_test.astype(np.int64, copy=False),
+    }
+    return X, y, meta, splits
