@@ -210,6 +210,7 @@ tempCodeRunnerFile.py
 
 data/raw/*
 !data/raw/.gitkeep
+!data/raw/mjd_complete_subset.npz
 data/exported_features/*
 !data/exported_features/.gitkeep
 *.csv
